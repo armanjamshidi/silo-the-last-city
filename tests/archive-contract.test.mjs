@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import ts from "typescript";
+import { archiveFilter, indexZone, persianTitle } from "../app/archive-search.mjs";
 import { makeArchiveHash, parseArchiveHash } from "../app/archive-url.mjs";
 
 const sourcePath = new URL("../app/SiloExperience.tsx", import.meta.url);
@@ -37,6 +38,7 @@ test("archive zones are unique, detailed and source-backed", async () => {
     assert.ok(scene && ts.isStringLiteral(scene));
     assert.ok(details && ts.isArrayLiteralExpression(details));
     assert.ok(details.elements.length >= 6, `${id.text} should have at least six modeled anchors`);
+    assert.match(persianTitle({ id: id.text, name: "fallback" }), /[آ-ی]/);
     zoneIds.push(id.text);
     scenes.push(scene.text);
   }
@@ -72,4 +74,22 @@ test("season three atlas preserves counts, continuities and connection layers", 
   assert.match(atlas, /VISUAL_GROUPS = \[8, 8, 7, 7, 7, 7, 5\]/);
   for (const layer of ["COMMAND", "SAFEGUARD", "S3 EVENTS", "BOOK ROUTE"]) assert.match(atlas, new RegExp(layer));
   for (const plan of ["tv18", "tv17", "book", "silo1"]) assert.match(atlas, new RegExp(`id: "${plan}"`));
+});
+
+test("archive search matches bilingual terms, codes and displayed floors", () => {
+  const base = {
+    group: "internal", id: "mechanical", name: "MECHANICAL", levels: "Levels 130—144",
+    code: "L-140", kicker: "", description: "", people: ["Juliette Nichols"],
+    details: [{ name: "Generator", note: "Turbine" }],
+  };
+  const entry = indexZone(base);
+  for (const term of ["", "  مکانیک  ", "مكانيك", "ژنراتور", "طبقه ۱۳۵", "١٣٠", "Level 144", "L-۱۴۰", "juliette", "TURBINE"]) {
+    assert.ok(archiveFilter(term)(entry), term);
+  }
+  for (const term of ["129", "145", "14", "IT"]) assert.equal(archiveFilter(term)(entry), false);
+  const unknown = indexZone({ ...base, levels: "Upper Mids / exact level sealed", code: "M-038", level: 38 });
+  assert.equal(archiveFilter("۳۸")(unknown), false);
+  const it = indexZone({ ...base, id: "it", name: "I.T.", levels: "Level 19 · fan frame index" });
+  for (const term of ["IT", "آی تی", "آی‌تی", "۱۹"]) assert.ok(archiveFilter(term)(it));
+  assert.ok(archiveFilter("۵۰")(indexZone({ ...base, group: "network", levels: "50 structures" })));
 });

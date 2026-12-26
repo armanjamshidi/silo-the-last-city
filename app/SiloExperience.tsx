@@ -50,6 +50,8 @@ import {
 import * as THREE from "three";
 import { archiveFilter, indexZone, persianTitle } from "./archive-search.mjs";
 import { makeArchiveHash, parseArchiveHash } from "./archive-url.mjs";
+import InspectionControls from "./InspectionControls";
+import { createInspection, type Inspection } from "./inspection";
 import SiloAtlas from "./SiloAtlas";
 
 type DetailTag = "ON SCREEN" | "BOOK CANON" | "CHARACTER THEORY" | "FAN RECON" | "INFERRED";
@@ -1001,6 +1003,11 @@ export default function SiloExperience() {
   const [autoRotate, setAutoRotate] = useState(false);
   // Start with the CSS cutaway visible so server-rendered previews and
   // WebGL-restricted iframes never collapse to an empty black stage.
+  const inspectionRef = useRef<Inspection | null>(null);
+  const [walking, setWalking] = useState(false);
+  const [eco, setEco] = useState(false);
+  const ecoRef = useRef(false);
+  useEffect(() => { ecoRef.current = eco; }, [eco]);
   const [webglUnavailable, setWebglUnavailable] = useState(true);
   const [help, setHelp] = useState(false);
   const [mobilePanel, setMobilePanel] = useState(false);
@@ -1116,6 +1123,7 @@ export default function SiloExperience() {
     const applyHash = () => {
       const archived = readArchiveHash();
       if (!archived) return;
+      activeViewRef.current = { mode: archived.view, zone: archived.zone };
       setSelected(archived.zone);
       setSectorTab(archived.zone.group);
       setViewMode(archived.view);
@@ -1207,9 +1215,29 @@ export default function SiloExperience() {
     renderer.domElement.setAttribute("tabindex", "0");
     renderer.domElement.setAttribute("aria-description", "Drag to orbit, Shift-drag to move vertically, scroll or plus and minus to zoom, and R to reset the view.");
     mount.appendChild(renderer.domElement);
+    const inspection = createInspection(scene, camera);
+    const setInspection = (on: boolean) => {
+      if (on) {
+        const { mode, zone } = activeViewRef.current;
+        if (mode !== "section") return;
+        sceneModeRef.current(mode, zone);
+      }
+      renderer.domElement.setAttribute("aria-description", on
+        ? "Move with WASD, look with arrow keys or drag, and press Escape to exit."
+        : "Drag to orbit, Shift-drag to pan, scroll to zoom, and R to reset.");
+      inspection.enable(on);
+      setWalking(on);
+      if (on) {
+        setAutoRotate(false);
+        setJourneyOpen(false);
+        renderer.domElement.focus({ preventScroll: true });
+      }
+    };
+    inspectionRef.current = { toggle: () => setInspection(!inspection.active), step: inspection.step };
     const onContextLost = (event: Event) => {
       event.preventDefault();
       setWebglUnavailable(true);
+      setInspection(false);
       rendererHealthy = false;
     };
     renderer.domElement.addEventListener("webglcontextlost", onContextLost, false);
@@ -1609,6 +1637,10 @@ export default function SiloExperience() {
     const detailRoot = new THREE.Group();
     detailRoot.visible = false;
     scene.add(detailRoot);
+    // A cool backlight separates metal edges from the warm practical lights.
+    const rim = new THREE.DirectionalLight(0x98ceec, 1.35);
+    rim.position.set(-5, 3, -6);
+    detailRoot.add(rim);
     const detailGroups = new Map<string, THREE.Group>();
     const detailWallMat = new THREE.MeshStandardMaterial({ color: 0x262923, roughness: 0.9, metalness: 0.08 });
     const detailMetalMat = new THREE.MeshStandardMaterial({ color: 0x5c5b53, roughness: 0.42, metalness: 0.72 });
@@ -2793,6 +2825,8 @@ export default function SiloExperience() {
       cameraState.targetPitch = 0.01;
     };
     sceneModeRef.current = (mode, zone) => {
+      activeViewRef.current = { mode, zone };
+      if (inspection.active) setInspection(false);
       world.visible = mode === "overview";
       detailRoot.visible = mode === "section";
       networkRoot.visible = mode === "network";
@@ -2827,11 +2861,18 @@ export default function SiloExperience() {
       sceneModeRef.current(mode, zone);
     };
 
+    const pointers = new Map<number, [number, number]>();
+    const separation = () => {
+      const [a,b] = Array.from(pointers.values());
+      return Math.hypot(a[0]-b[0], a[1]-b[1]);
+    };
     let dragging = false;
     let panning = false;
     let pointerX = 0;
     let pointerY = 0;
     const onPointerDown = (event: PointerEvent) => {
+      if (pointers.size >= 2) return;
+      pointers.set(event.pointerId, [event.clientX, event.clientY]);
       dragging = true;
       pointerX = event.clientX;
       pointerY = event.clientY;
@@ -2840,10 +2881,21 @@ export default function SiloExperience() {
       setAutoRotate(false);
     };
     const onPointerMove = (event: PointerEvent) => {
-      if (!dragging) return;
+      if (!pointers.has(event.pointerId)) return;
+      const before = pointers.size === 2 ? separation() : 0;
+      pointers.set(event.pointerId, [event.clientX, event.clientY]);
+      if (pointers.size === 2) {
+        const after = separation();
+        if (before > 1 && after > 1) {
+          if (inspection.active) inspection.move(0, (after-before)*.015);
+          else cameraState.targetDistance = THREE.MathUtils.clamp(cameraState.targetDistance*before/after, 10, 220);
+        }
+        return;
+      }
       const deltaX = event.clientX - pointerX;
       const deltaY = event.clientY - pointerY;
-      if (panning || event.shiftKey) {
+      if (inspection.active) inspection.look(deltaX, deltaY);
+      else if (panning || event.shiftKey) {
         cameraState.targetY = THREE.MathUtils.clamp(cameraState.targetY + deltaY * 0.055, -30, 24);
         cameraState.targetX = THREE.MathUtils.clamp(cameraState.targetX - deltaX * 0.035, -14, 14);
       } else {
@@ -2853,14 +2905,38 @@ export default function SiloExperience() {
       pointerX = event.clientX;
       pointerY = event.clientY;
     };
-    const onPointerUp = () => { dragging = false; panning = false; };
+    const onPointerUp = (event: PointerEvent) => {
+      pointers.delete(event.pointerId);
+      dragging = pointers.size > 0;
+      if (dragging) [pointerX, pointerY] = Array.from(pointers.values())[0];
+      else panning = false;
+    };
     const onContextMenu = (event: MouseEvent) => event.preventDefault();
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
+      if (inspection.active) { inspection.move(0, -event.deltaY*.004); return; }
       if (event.shiftKey) cameraState.targetY = THREE.MathUtils.clamp(cameraState.targetY + event.deltaY * 0.02, -30, 24);
       else cameraState.targetDistance = THREE.MathUtils.clamp(cameraState.targetDistance + event.deltaY * 0.04, 10, 220);
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (inspection.active) {
+        if (event.altKey || event.metaKey || event.ctrlKey) return;
+        switch (event.code) {
+          case "KeyW": inspection.step("forward"); break;
+          case "KeyS": inspection.step("back"); break;
+          case "KeyA": inspection.step("left"); break;
+          case "KeyD": inspection.step("right"); break;
+          case "ArrowLeft": inspection.look(-24,0); break;
+          case "ArrowRight": inspection.look(24,0); break;
+          case "ArrowUp": inspection.look(0,-24); break;
+          case "ArrowDown": inspection.look(0,24); break;
+          case "Escape": setInspection(false); break;
+          default: return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "PageUp", "PageDown", "+", "=", "-", "_", "r", "R"].includes(event.key)) event.preventDefault();
       if (event.key === "ArrowLeft") cameraState.targetYaw -= 0.12;
       if (event.key === "ArrowRight") cameraState.targetYaw += 0.12;
@@ -2889,7 +2965,7 @@ export default function SiloExperience() {
       renderer.setSize(width, height);
       camera.aspect = width / Math.max(height, 1);
       camera.updateProjectionMatrix();
-      resetRef.current();
+      if (!inspection.active) resetRef.current();
     };
     const observer = new ResizeObserver(resize);
     observer.observe(mount);
@@ -2897,6 +2973,8 @@ export default function SiloExperience() {
 
     const clock = new THREE.Clock();
     let frame = 0;
+    let saving = false;
+    const projected = new THREE.Vector3();
     let lastRenderedFrame = 0;
     let animationFrame = 0;
     let rendererHealthy = false;
@@ -2912,43 +2990,52 @@ export default function SiloExperience() {
         animationFrame = requestAnimationFrame(animate);
         return;
       }
-      // The atlas covers the backdrop; touch and low-core devices draw at 30fps.
-      const frameBudget = activeViewRef.current.mode === "network" ? 100 : (lowPowerDevice || reducedMotion.matches ? 33 : 0);
+      if (saving !== ecoRef.current) {
+        saving = ecoRef.current;
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, saving ? 1 : lowPowerDevice ? 1.25 : 1.75));
+        renderer.shadowMap.enabled = !saving;
+        rim.visible = !saving;
+      }
+      const frameBudget = activeViewRef.current.mode === "network" ? 100 : saving ? 41 : (lowPowerDevice || reducedMotion.matches ? 33 : 0);
       if (now - lastRenderedFrame < frameBudget) {
         animationFrame = requestAnimationFrame(animate);
         return;
       }
       lastRenderedFrame = now;
       const delta = Math.min(clock.getDelta(), 0.05);
-      if (autoRotateRef.current && !dragging) cameraState.targetYaw += delta * 0.055;
-      const cameraBlend = reducedMotion.matches ? 1 : 0.055;
-      const distanceBlend = reducedMotion.matches ? 1 : 0.045;
-      cameraState.yaw = THREE.MathUtils.lerp(cameraState.yaw, cameraState.targetYaw, cameraBlend);
-      cameraState.pitch = THREE.MathUtils.lerp(cameraState.pitch, cameraState.targetPitch, cameraBlend);
-      cameraState.distance = THREE.MathUtils.lerp(cameraState.distance, cameraState.targetDistance, distanceBlend);
-      target.x = THREE.MathUtils.lerp(target.x, cameraState.targetX, distanceBlend);
-      target.y = THREE.MathUtils.lerp(target.y, cameraState.targetY, distanceBlend);
-      target.z = THREE.MathUtils.lerp(target.z, cameraState.targetZ, distanceBlend);
-      camera.position.set(
-        target.x + Math.sin(cameraState.yaw) * Math.cos(cameraState.pitch) * cameraState.distance,
-        target.y + Math.sin(cameraState.pitch) * cameraState.distance,
-        target.z + Math.cos(cameraState.yaw) * Math.cos(cameraState.pitch) * cameraState.distance,
-      );
-      camera.lookAt(target);
+      if (!inspection.active) {
+        if (autoRotateRef.current && !dragging) cameraState.targetYaw += delta * 0.055;
+        const cameraBlend = reducedMotion.matches ? 1 : 1 - Math.pow(.945, delta * 60);
+        const distanceBlend = reducedMotion.matches ? 1 : 1 - Math.pow(.955, delta * 60);
+        cameraState.yaw = THREE.MathUtils.lerp(cameraState.yaw, cameraState.targetYaw, cameraBlend);
+        cameraState.pitch = THREE.MathUtils.lerp(cameraState.pitch, cameraState.targetPitch, cameraBlend);
+        cameraState.distance = THREE.MathUtils.lerp(cameraState.distance, cameraState.targetDistance, distanceBlend);
+        target.x = THREE.MathUtils.lerp(target.x, cameraState.targetX, distanceBlend);
+        target.y = THREE.MathUtils.lerp(target.y, cameraState.targetY, distanceBlend);
+        target.z = THREE.MathUtils.lerp(target.z, cameraState.targetZ, distanceBlend);
+        camera.position.set(
+          target.x + Math.sin(cameraState.yaw) * Math.cos(cameraState.pitch) * cameraState.distance,
+          target.y + Math.sin(cameraState.pitch) * cameraState.distance,
+          target.z + Math.cos(cameraState.yaw) * Math.cos(cameraState.pitch) * cameraState.distance,
+        );
+        camera.lookAt(target);
+      }
       if (!reducedMotion.matches) {
         dust.rotation.y += delta * 0.012;
         generator.rotation.x += delta * 0.18;
         animatedDetailRotors.forEach((rotor, index) => { rotor.rotation.x += delta * (0.3 + index * 0.04); });
       }
       frame += 1;
-      if (frame % 2 === 0) {
+      if (world.visible && frame % 2 === 0) {
+        camera.updateMatrixWorld();
+        const { clientWidth, clientHeight } = mount;
         ZONES.forEach((zone) => {
           const element = hotspotRefs.current[zone.id];
           if (!element) return;
           if (zone.group === "network") return;
-          const position = new THREE.Vector3(0.5, zoneViewY(zone), zone.group === "below" ? 4 : 7.2).project(camera);
+          const position = projected.set(0.5, zoneViewY(zone), zone.group === "below" ? 4 : 7.2).project(camera);
           const visible = position.z < 1 && Math.abs(position.x) < 1.05 && Math.abs(position.y) < 1.1;
-          element.style.transform = `translate3d(${(position.x * 0.5 + 0.5) * mount.clientWidth}px, ${(-position.y * 0.5 + 0.5) * mount.clientHeight}px, 0)`;
+          element.style.transform = `translate3d(${(position.x * 0.5 + 0.5) * clientWidth}px, ${(-position.y * 0.5 + 0.5) * clientHeight}px, 0)`;
           element.style.opacity = visible ? "1" : "0";
           element.style.visibility = visible ? "visible" : "hidden";
           element.style.pointerEvents = visible ? "auto" : "none";
@@ -2991,6 +3078,8 @@ export default function SiloExperience() {
       });
       screenTexture.dispose();
       detailTextures.forEach((texture) => texture.dispose());
+      inspectionRef.current = null;
+      key.shadow.dispose();
       renderer.dispose();
       renderer.domElement.remove();
       visualRef.current = {};
@@ -3143,7 +3232,7 @@ export default function SiloExperience() {
         <div className="depth-readout"><span>{sectorTab === "network" ? "KNOWN FIELD" : "EST. VERTICAL REACH"}</span><strong>{sectorTab === "network" ? "50" : ">1,440"}<small>{sectorTab === "network" ? " silos" : " m"}</small></strong><div className="depth-scale"><i /></div><small>{sectorTab === "network" ? "1 CENTER / 49 OUTER" : "BEDROCK / CONTROLLED VOID"}</small></div>
       </aside>
 
-      <section data-view={viewMode} data-renderer={webglUnavailable ? "fallback" : "webgl"} ref={viewerRef} className="viewer-shell" inert={help} aria-label="Silo 18 structural archive viewer">
+      <section data-walking={walking} data-view={viewMode} data-renderer={webglUnavailable ? "fallback" : "webgl"} ref={viewerRef} className="viewer-shell" inert={help} aria-label="Silo 18 structural archive viewer">
         <div ref={mountRef} className="three-stage" inert={viewMode === "network"} aria-hidden={viewMode === "network"} />
         {webglUnavailable && viewMode !== "network" && <p className="renderer-notice" role="status">{language === "fa" ? "نمای ساده · برای کاوش، یک بخش را انتخاب کنید" : "Simplified view · select a section to explore"}</p>}
         {shareMessage && <p className="share-notice" role="status">{shareMessage}</p>}
@@ -3193,14 +3282,25 @@ export default function SiloExperience() {
             <i /><span>{zone.name}</span>
           </button>
         ))}
+        {walking && <div className="inspection-hint" role="status" dir="auto">
+          {language === "fa" ? "سکوی بازدید · برای نگاه کردن بکشید · حرکت با WASD یا دکمه‌ها" : "Viewing deck · Drag to look · Move with WASD or buttons"}
+        </div>}
         <div className="viewer-toolbar" aria-label="3D viewer controls">
+          {viewMode === "section" && !webglUnavailable && <InspectionControls active={walking} fa={language === "fa"}
+            toggle={() => inspectionRef.current?.toggle()} step={direction => inspectionRef.current?.step(direction)} />}
+          {!walking && <>
           <button disabled={webglUnavailable || viewMode === "network"} onClick={() => setAutoRotate((value) => !value)} title="Toggle auto rotation" aria-pressed={autoRotate}>{autoRotate ? <Pause size={17} /> : <Play size={17} />}</button>
           <button disabled={webglUnavailable || viewMode === "network"} onClick={() => resetRef.current()} title="Reset view"><RotateCcw size={17} /></button><span />
-          <button disabled={webglUnavailable || viewMode !== "overview"} onClick={() => setCutaway((value) => !value)} className={cutaway ? "is-active" : ""} title="Toggle cutaway" aria-pressed={cutaway}>{cutaway ? <Eye size={17} /> : <EyeOff size={17} />}</button>
-          <button disabled={webglUnavailable || viewMode === "network"} onClick={() => panRef.current(3.5)} title="Move view up" aria-label="Move view up"><ArrowUp size={17} /></button>
-          <button disabled={webglUnavailable || viewMode === "network"} onClick={() => panRef.current(-3.5)} title="Move view down" aria-label="Move view down"><ArrowDown size={17} /></button><span />
+          {viewMode === "overview" && <>
+          <button disabled={webglUnavailable} onClick={() => setCutaway((value) => !value)} className={cutaway ? "is-active" : ""} title="Toggle cutaway" aria-pressed={cutaway}>{cutaway ? <Eye size={17} /> : <EyeOff size={17} />}</button>
+          <button disabled={webglUnavailable} onClick={() => panRef.current(3.5)} title="Move view up" aria-label="Move view up"><ArrowUp size={17} /></button>
+          <button disabled={webglUnavailable} onClick={() => panRef.current(-3.5)} title="Move view down" aria-label="Move view down"><ArrowDown size={17} /></button><span />
+          </>}
           <button disabled={webglUnavailable || viewMode === "network"} onClick={() => zoomRef.current(7)} title="Zoom out" aria-label="Zoom out"><ZoomOut size={17} /></button>
           <button disabled={webglUnavailable || viewMode === "network"} onClick={() => zoomRef.current(-7)} title="Zoom in" aria-label="Zoom in"><ZoomIn size={17} /></button>
+          </>}
+          {!webglUnavailable && viewMode !== "network" && <button className="eco-toggle" aria-pressed={eco}
+            title={language === "fa" ? "حالت کم‌مصرف" : "Power saving"} onClick={() => setEco(value => !value)}>ECO</button>}
           <button onClick={toggleFocusMode} className={focusMode ? "is-active" : ""} title={focusMode ? "Exit full-screen viewer" : "Open full-screen viewer"} aria-label={focusMode ? "Exit full-screen viewer" : "Open full-screen viewer"} aria-pressed={focusMode}>{focusMode ? <Minimize2 size={17} /> : <Maximize2 size={17} />}</button>
         </div>
         <button className="side-panel-toggle side-panel-toggle--left" onClick={() => setLeftPanelOpen((value) => !value)} aria-label={leftPanelOpen ? "Hide archive panel" : "Show archive panel"} title={leftPanelOpen ? "Hide archive panel" : "Show archive panel"}>{leftPanelOpen ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}</button>
@@ -3287,13 +3387,13 @@ export default function SiloExperience() {
         </div>}
       </aside>
 
-      <footer className="statusbar"><span><i className="status-dot" /> {webglUnavailable ? "SIMPLIFIED VIEW" : "LIVE MODEL"}</span><span>{webglUnavailable ? "SELECT A SECTION TO EXPLORE" : "DRAG TO ORBIT · SHIFT-DRAG TO PAN"}</span><span>{webglUnavailable ? "SWITCH TO NETWORK FOR THE 50-SILO ATLAS" : "SCROLL TO ZOOM · FOCUS FOR FULL VIEW"}</span><span className="statusbar__right">PACT ARCHIVE / ACCESS 02</span></footer>
+      <footer className="statusbar"><span><i className="status-dot" /> {webglUnavailable ? "SIMPLIFIED VIEW" : "LIVE MODEL"}</span><span>{webglUnavailable ? "SELECT A SECTION TO EXPLORE" : walking ? "WASD · DRAG TO LOOK" : "DRAG TO ORBIT · SHIFT-DRAG TO PAN"}</span><span>{webglUnavailable ? "SWITCH TO NETWORK FOR THE 50-SILO ATLAS" : walking ? "ESC · EXIT WALK" : "SCROLL TO ZOOM · FOCUS FOR FULL VIEW"}</span><span className="statusbar__right">PACT ARCHIVE / ACCESS 02</span></footer>
       {help && (
         <div className="modal-backdrop" role="presentation" onMouseDown={() => setHelp(false)}>
           <div ref={helpRef} className="help-modal" role="dialog" aria-modal="true" aria-labelledby="help-title" onMouseDown={(event) => event.stopPropagation()}>
             <button className="help-modal__close" onClick={() => setHelp(false)} aria-label="Close"><X size={19} /></button>
             <Layers3 size={24} /><span className="eyebrow">ARCHIVE INTERFACE / SPOILERS</span><h2 id="help-title">Explore the city—and what lies beneath it</h2>
-            <div className="help-grid"><div><b>OVERVIEW</b><span>144 levels plus the buried undercroft</span></div><div><b>SECTION</b><span>Enter a purpose-built 3D diorama</span></div><div><b>FOCUS MODE</b><span>Hide both panels and expand the 3D viewer</span></div><div><b>PAN</b><span>Use the up/down controls or Shift-drag the model</span></div><div><b>ZOOM</b><span>Scroll or use the −/+ controls for a wider range</span></div><div><b>SERIES / INFERRED</b><span>Every detail carries an evidence label</span></div></div>
+            <div className="help-grid"><div><b>OVERVIEW</b><span>144 levels plus the buried undercroft</span></div><div><b>SECTION</b><span>Enter a purpose-built 3D diorama</span></div><div><b>FOCUS MODE</b><span>Hide both panels and expand the 3D viewer</span></div><div><b>PAN</b><span>Use the up/down controls or Shift-drag the model</span></div><div><b>ZOOM</b><span>Pinch, scroll or use −/+ to zoom</span></div><div><b>WALK</b><span>In Section, enter the viewing deck. Drag to look, use WASD to move, and press Escape to exit.</span></div><div><b>ECO</b><span>Limit resolution and frame rate and disable shadows.</span></div><div><b>SERIES / INFERRED</b><span>Every detail carries an evidence label</span></div></div>
             <button className="primary-button" onClick={() => setHelp(false)}>ENTER ARCHIVE <ChevronRight size={16} /></button>
           </div>
         </div>

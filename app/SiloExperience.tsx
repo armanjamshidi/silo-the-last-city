@@ -48,6 +48,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import * as THREE from "three";
+import { archiveFilter, indexZone, persianTitle } from "./archive-search.mjs";
 import { makeArchiveHash, parseArchiveHash } from "./archive-url.mjs";
 import SiloAtlas from "./SiloAtlas";
 
@@ -619,6 +620,8 @@ const ZONES: Zone[] = [
   },
 ];
 
+const ZONE_INDEX = ZONES.map(indexZone);
+
 const SERIES_SOURCE: SourceReference = {
   label: "Apple TV+ — Silo",
   coverage: SERIES_COVERAGE,
@@ -783,7 +786,7 @@ const UI_COPY = {
     inside: "INSIDE",
     below: "BELOW",
     grid: "GRID",
-    search: "Search rooms, systems or people",
+    search: "Search rooms, levels or people",
     noResults: "No archive sections match this search.",
     overview: "OVERVIEW",
     section: "SECTION",
@@ -808,7 +811,7 @@ const UI_COPY = {
     inside: "داخل سیلو",
     below: "زیر سازه",
     grid: "شبکه",
-    search: "جست‌وجوی فضا، سیستم یا شخصیت",
+    search: "جست‌وجوی بخش یا طبقه، مثل ۱۳۵",
     noResults: "بخشی با این جست‌وجو پیدا نشد.",
     overview: "نمای کلی",
     section: "نمای بخش",
@@ -1069,13 +1072,8 @@ export default function SiloExperience() {
   const activeJourney = JOURNEYS.find((journey) => journey.id === journeyId) ?? JOURNEYS[0];
 
   const visibleZones = useMemo(() => {
-    const normalized = query.trim().toLocaleLowerCase();
-    return ZONES.filter((zone) => {
-      if (zone.group !== sectorTab) return false;
-      if (!normalized) return true;
-      return [zone.name, zone.kicker, zone.levels, zone.description, ...zone.people, ...zone.details.flatMap((detail) => [detail.name, detail.note])]
-        .some((value) => value.toLocaleLowerCase().includes(normalized));
-    });
+    const matches = archiveFilter(query);
+    return ZONES.filter((zone, index) => zone.group === sectorTab && matches(ZONE_INDEX[index]));
   }, [query, sectorTab]);
 
   useEffect(() => {
@@ -3125,12 +3123,16 @@ export default function SiloExperience() {
           <button className={sectorTab === "below" ? "active" : ""} onClick={() => setSectorTab("below")} role="tab" aria-selected={sectorTab === "below"} tabIndex={sectorTab === "below" ? 0 : -1}>{copy.below}</button>
           <button className={sectorTab === "network" ? "active" : ""} onClick={() => { setSectorTab("network"); showNetwork(); }} role="tab" aria-selected={sectorTab === "network"} tabIndex={sectorTab === "network" ? 0 : -1}>{copy.grid}</button>
         </div>
-        <div className="archive-search"><Search size={15} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={copy.search} aria-label={copy.search} />{query && <button onClick={() => setQuery("")} aria-label="Clear search"><X size={13} /></button>}</div>
+        <div className="archive-search"><Search size={15} /><input dir="auto" onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) return;
+          if (event.key === "Escape") setQuery("");
+          if (event.key === "Enter" && query.trim() && visibleZones.length === 1) chooseZone(visibleZones[0]);
+        }} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={copy.search} aria-label={copy.search} />{query && <button onClick={() => setQuery("")} aria-label={language === "fa" ? "پاک کردن جست‌وجو" : "Clear search"}><X size={13} /></button>}</div>
         <div className="level-list" role="tabpanel" aria-label={`${sectorTab} archive sections`}>
           {visibleZones.map((zone, index) => (
             <button key={zone.id} className={`level-button ${selected.id === zone.id ? "level-button--active" : ""}`} onClick={() => chooseZone(zone)} style={{ "--zone": zone.color } as React.CSSProperties} aria-current={selected.id === zone.id ? "location" : undefined}>
               <span className="level-button__number">{String(index + 1).padStart(2, "0")}</span>
-              <span dir="ltr"><b>{zone.name}</b><small>{zone.levels}</small></span><ChevronRight size={14} />
+              <span dir="ltr"><b dir="auto" lang={language}>{language === "fa" ? persianTitle(zone) : zone.name}</b><small>{zone.levels}</small></span><ChevronRight size={14} />
             </button>
           ))}
           {visibleZones.length === 0 && <p className="archive-empty">{copy.noResults}</p>}

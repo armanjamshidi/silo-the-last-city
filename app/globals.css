@@ -1022,3 +1022,10 @@ input:focus-visible,
   .silo-atlas__tabs button { padding-inline: 3px; }
   .silo-atlas__tabs svg { display: none; }
 }
+
+.level-button b:lang(fa) {
+  font-size: 12px;
+  letter-spacing: normal;
+  text-align: right;
+  line-height: 1.6;
+}
